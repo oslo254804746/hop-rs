@@ -11,6 +11,7 @@ use tokio::sync::{mpsc, watch, Mutex};
 
 use super::{
     client,
+    commands::PlainMenuState,
     server::{
         accepts_sftp_request, audit_denied_attempt, spawn_tui_termination_watcher,
         start_tui_session, AuthInfo, ChannelState, DenialReason, PtySize, AUTHORIZATION_DENIED,
@@ -26,6 +27,11 @@ pub type SelectedAssetCleanup = (
     Arc<StdMutex<Option<ResolvedTuiTarget>>>,
     Arc<Mutex<Option<Arc<client::ManagedClientSession>>>>,
 );
+
+pub enum ReturnMenu {
+    Tui(Box<TuiResources>),
+    Plain(Box<PlainMenuState>),
+}
 
 #[derive(Clone)]
 pub struct BridgeControl {
@@ -66,6 +72,51 @@ mod tests {
         assert_eq!(managed_session_mode(ManagedSessionMode::Exec), "exec");
         assert_eq!(managed_session_mode(ManagedSessionMode::Sftp), "sftp");
     }
+
+    #[test]
+    fn classify_connect_failure_maps_stages_and_sanitizes_reason() {
+        let err = anyhow::anyhow!("connect 10.0.0.1:22 timed out after 5000ms\nsecond line");
+        let (stage, reason) = classify_connect_failure(&err);
+        assert_eq!(stage, "tcp-connect");
+        assert!(!reason.contains('\n'));
+        assert!(reason.contains("timed out"));
+
+        let err = anyhow::anyhow!("target SSH host key verification failed for 10.0.0.1:22");
+        assert_eq!(classify_connect_failure(&err).0, "host-key-verify");
+
+        let err = anyhow::anyhow!("target password authentication failed");
+        assert_eq!(classify_connect_failure(&err).0, "authentication");
+
+        let err = anyhow::anyhow!("authenticate jump host bastion: failed");
+        assert_eq!(classify_connect_failure(&err).0, "jump-chain");
+    }
+
+    #[test]
+    fn connect_error_banner_includes_target_stage_reason_and_prompt() {
+        let asset = Asset {
+            id: "a1".to_string(),
+            name: "openwrt".to_string(),
+            protocol: hop_core::ASSET_PROTOCOL_SSH.to_string(),
+            hostname: "192.168.1.1".to_string(),
+            port: 22,
+            display_name: None,
+            description: None,
+            tags: Vec::new(),
+            credential_id: Some("c1".to_string()),
+            via_asset_id: None,
+            allow_tcp_forwarding: true,
+            created_at: None,
+            updated_at: None,
+            health: hop_core::AssetHealth::unknown("a1"),
+        };
+        let err = anyhow::anyhow!("connect 192.168.1.1:22: connection refused");
+        let banner = format_connect_error_banner(&asset, &err, true);
+        assert!(banner.contains("[Hop] Connection failed"));
+        assert!(banner.contains("Target: openwrt (192.168.1.1:22)"));
+        assert!(banner.contains("Stage:  tcp-connect"));
+        assert!(banner.contains("connection refused"));
+        assert!(banner.contains("Press Enter to return to Hop menu"));
+    }
 }
 
 pub struct ManagedBridgeOptions {
@@ -84,7 +135,7 @@ pub struct ManagedBridgeOptions {
     pub pty_requested: bool,
     pub command: Option<Vec<u8>>,
     pub session_mode: ManagedSessionMode,
-    pub return_to_tui: Option<(SharedChannels, TuiResources)>,
+    pub return_menu: Option<(SharedChannels, ReturnMenu)>,
     pub tui_target_guard: Option<TuiTargetGuard>,
     pub parent_closed: Option<watch::Receiver<bool>>,
     pub selected_asset_cleanup: Option<SelectedAssetCleanup>,
@@ -213,7 +264,7 @@ pub fn spawn_deferred_sftp_bridge(options: DeferredSftpBridgeOptions) -> BridgeC
                 pty_requested: false,
                 command: None,
                 session_mode: ManagedSessionMode::Sftp,
-                return_to_tui: None,
+                return_menu: None,
                 tui_target_guard: None,
                 parent_closed: Some(candidate.parent_closed),
                 selected_asset_cleanup: None,
@@ -247,7 +298,8 @@ async fn run_managed_bridge(
     mut resize: mpsc::UnboundedReceiver<PtySize>,
     mut client_closed_rx: watch::Receiver<()>,
 ) {
-    let should_return_to_tui = options.return_to_tui.is_some();
+    let should_return_to_tui = options.return_menu.is_some();
+    let is_plain_return = matches!(options.return_menu, Some((_, ReturnMenu::Plain(_))));
     let session = options
         .db
         .start_session(NewSession {
@@ -285,10 +337,21 @@ async fn run_managed_bridge(
         }
         let is_sftp = options.session_mode == ManagedSessionMode::Sftp;
         let is_exec = options.session_mode == ManagedSessionMode::Exec;
-        if !is_sftp && !is_exec {
+        if !is_sftp && !is_exec && options.pty_requested {
+            let banner = if is_plain_return {
+                format!(
+                    "\r\nConnecting to {} ({}:{})...\r\n",
+                    options.asset.name, options.asset.hostname, options.asset.port
+                )
+            } else {
+                format!(
+                    "\r\n\x1b[2J\x1b[HConnecting to {} ({}:{})...\r\n",
+                    options.asset.name, options.asset.hostname, options.asset.port
+                )
+            };
             let _ = options
                 .handle
-                .data(options.channel_id, b"\r\n\x1b[2J\x1b[HConnecting to target...\r\n".to_vec())
+                .data(options.channel_id, banner.into_bytes())
                 .await;
         }
         let command = if is_exec {
@@ -350,6 +413,11 @@ async fn run_managed_bridge(
                 ) => target
             }
         } else {
+            let pty = options.pty_requested.then_some((
+                options.pty_term.as_str(),
+                options.pty.width as u32,
+                options.pty.height as u32,
+            ));
             tokio::select! {
                 Some(()) = terminate.recv() => {
                     terminated = true;
@@ -367,9 +435,7 @@ async fn run_managed_bridge(
                     options.db.clone(),
                     options.master_key.clone(),
                     &options.asset,
-                    &options.pty_term,
-                    options.pty.width as u32,
-                    options.pty.height as u32,
+                    pty,
                     options.connect_timeout,
                 ) => target
             }
@@ -437,7 +503,7 @@ async fn run_managed_bridge(
                         }
                     }
                 }
-                Some(size) = resize.recv(), if !is_sftp && (!is_exec || options.pty_requested) => {
+                Some(size) = resize.recv(), if !is_sftp && options.pty_requested => {
                     target.channel.window_change(size.width as u32, size.height as u32, 0, 0).await?;
                 }
                 msg = target.channel.wait() => {
@@ -535,40 +601,156 @@ async fn run_managed_bridge(
             .await;
         let _ = options.handle.eof(options.channel_id).await;
         let _ = options.handle.close(options.channel_id).await;
-    } else if let Some((channels, mut tui)) = options.return_to_tui.take() {
+    } else if let Some((channels, return_menu)) = options.return_menu.take() {
+        drop(options.tui_target_guard.take());
         if client_closed {
-            drop(options.tui_target_guard.take());
+            channels.lock().await.remove(&options.channel_id);
             return;
         }
+        let failure_notice = match &result {
+            Ok(_) => {
+                let msg = if options.pty_requested {
+                    "\r\nTarget session ended. Returning to Hop...\r\n"
+                } else {
+                    "\nTarget session ended. Returning to Hop...\n"
+                };
+                let _ = options
+                    .handle
+                    .data(options.channel_id, msg.as_bytes().to_vec())
+                    .await;
+                None
+            }
+            Err(err) => {
+                let (stage, reason) = classify_connect_failure(err);
+                let banner =
+                    format_connect_error_banner(&options.asset, err, options.pty_requested);
+                let _ = options
+                    .handle
+                    .data(options.channel_id, banner.into_bytes())
+                    .await;
+                match wait_for_error_ack(&mut inbound, &mut client_closed_rx).await {
+                    ErrorAck::ReturnToMenu => {
+                        let returning = if options.pty_requested {
+                            "\r\nReturning to Hop...\r\n"
+                        } else {
+                            "\nReturning to Hop...\n"
+                        };
+                        let _ = options
+                            .handle
+                            .data(options.channel_id, returning.as_bytes().to_vec())
+                            .await;
+                        let short_reason: String = reason.chars().take(120).collect();
+                        Some(format!(
+                            "Failed: {} [{}] {}",
+                            options.asset.name, stage, short_reason
+                        ))
+                    }
+                    ErrorAck::Quit => {
+                        channels.lock().await.remove(&options.channel_id);
+                        let _ = options
+                            .handle
+                            .exit_status_request(options.channel_id, 1)
+                            .await;
+                        let _ = options.handle.eof(options.channel_id).await;
+                        let _ = options.handle.close(options.channel_id).await;
+                        return;
+                    }
+                    ErrorAck::Disconnected => {
+                        channels.lock().await.remove(&options.channel_id);
+                        return;
+                    }
+                }
+            }
+        };
         let reopened_selector_guard = options
             .active_sessions
             .register_tui_selector(&options.auth.key_id, options.peer_ip);
-        drop(options.tui_target_guard.take());
-        let message = match &result {
-            Ok(_) => "\r\nTarget session ended. Returning to Hop...\r\n",
-            Err(err) => {
-                let msg = format!("\r\nTarget connection failed: {err}\r\nReturning to Hop...\r\n");
-                let _ = options
-                    .handle
-                    .data(options.channel_id, msg.into_bytes())
-                    .await;
-                ""
-            }
-        };
-        if !message.is_empty() {
-            let _ = options
-                .handle
-                .data(options.channel_id, message.as_bytes().to_vec())
-                .await;
-        }
         let should_return = channels.lock().await.contains_key(&options.channel_id);
         if should_return {
-            if let Ok(fresh_assets) = options.db.list_assets_for_key(&options.auth.key_id).await {
-                tui.set_assets(fresh_assets);
-            }
+            let fresh_assets = options
+                .db
+                .list_assets_for_key(&options.auth.key_id)
+                .await
+                .ok();
             match start_tui_session(&options.db, &options.auth, options.client_ip.clone()).await {
-                Ok(audit) => match tui.resume_after_target() {
-                    Ok(output) => {
+                Ok(audit) => match return_menu {
+                    ReturnMenu::Tui(mut tui) => {
+                        if let Some(assets) = fresh_assets {
+                            tui.set_assets(assets);
+                        }
+                        if let Some(notice) = failure_notice {
+                            tui.app.status_notice = Some(notice);
+                        }
+                        match tui.resume_after_target() {
+                            Ok(output) => {
+                                if options
+                                    .handle
+                                    .data(options.channel_id, output)
+                                    .await
+                                    .is_ok()
+                                {
+                                    let reopened_session_id = audit.id().to_string();
+                                    let (reopen_tx, reopen_rx) = mpsc::unbounded_channel();
+                                    channels.lock().await.insert(
+                                        options.channel_id,
+                                        ChannelState::Tui {
+                                            tui,
+                                            audit,
+                                            selector_guard: reopened_selector_guard,
+                                            probe_task: None,
+                                        },
+                                    );
+                                    spawn_tui_termination_watcher(
+                                        options.db.clone(),
+                                        options.active_sessions.clone(),
+                                        reopened_session_id.clone(),
+                                        channels.clone(),
+                                        options.channel_id,
+                                        options.handle.clone(),
+                                        reopen_rx,
+                                    );
+                                    options
+                                        .active_sessions
+                                        .register(reopened_session_id, reopen_tx)
+                                        .await;
+                                } else {
+                                    drop(reopened_selector_guard);
+                                    let error = "ssh channel closed while reopening Hop TUI";
+                                    let _ = audit.finish(&options.db, "failed", Some(error)).await;
+                                    let _ = options.handle.eof(options.channel_id).await;
+                                    let _ = options.handle.close(options.channel_id).await;
+                                }
+                            }
+                            Err(err) => {
+                                drop(reopened_selector_guard);
+                                let error = err.to_string();
+                                let _ = audit.finish(&options.db, "failed", Some(&error)).await;
+                                let _ = options
+                                    .handle
+                                    .data(
+                                        options.channel_id,
+                                        format!("\r\nFailed to reopen Hop TUI: {error}\r\n")
+                                            .into_bytes(),
+                                    )
+                                    .await;
+                                let _ = options.handle.eof(options.channel_id).await;
+                                let _ = options.handle.close(options.channel_id).await;
+                            }
+                        }
+                    }
+                    ReturnMenu::Plain(mut plain) => {
+                        if let Some(assets) = fresh_assets {
+                            plain.set_assets(assets);
+                        }
+                        let output = match failure_notice {
+                            Some(notice) => {
+                                let nl = if options.pty_requested { "\r\n" } else { "\n" };
+                                let mut buf = format!("{notice}{nl}").into_bytes();
+                                buf.extend_from_slice(&plain.render_menu());
+                                buf
+                            }
+                            None => plain.render_menu(),
+                        };
                         if options
                             .handle
                             .data(options.channel_id, output)
@@ -579,8 +761,8 @@ async fn run_managed_bridge(
                             let (reopen_tx, reopen_rx) = mpsc::unbounded_channel();
                             channels.lock().await.insert(
                                 options.channel_id,
-                                ChannelState::Tui {
-                                    tui: Box::new(tui),
+                                ChannelState::PlainMenu {
+                                    menu: plain,
                                     audit,
                                     selector_guard: reopened_selector_guard,
                                 },
@@ -600,25 +782,11 @@ async fn run_managed_bridge(
                                 .await;
                         } else {
                             drop(reopened_selector_guard);
-                            let error = "ssh channel closed while reopening Hop TUI";
+                            let error = "ssh channel closed while reopening Hop plain menu";
                             let _ = audit.finish(&options.db, "failed", Some(error)).await;
                             let _ = options.handle.eof(options.channel_id).await;
                             let _ = options.handle.close(options.channel_id).await;
                         }
-                    }
-                    Err(err) => {
-                        drop(reopened_selector_guard);
-                        let error = err.to_string();
-                        let _ = audit.finish(&options.db, "failed", Some(&error)).await;
-                        let _ = options
-                            .handle
-                            .data(
-                                options.channel_id,
-                                format!("\r\nFailed to reopen Hop TUI: {error}\r\n").into_bytes(),
-                            )
-                            .await;
-                        let _ = options.handle.eof(options.channel_id).await;
-                        let _ = options.handle.close(options.channel_id).await;
                     }
                 },
                 Err(err) => {
@@ -647,29 +815,34 @@ async fn run_managed_bridge(
                         .handle
                         .exit_status_request(options.channel_id, 1)
                         .await;
-                } else if options.session_mode == ManagedSessionMode::Exec {
-                    if !exit_reported {
+                } else {
+                    let (stage, reason) = classify_connect_failure(err);
+                    let line = format!(
+                        "hop: target '{}' ({}:{}) failed [{stage}]: {reason}",
+                        options.asset.name, options.asset.hostname, options.asset.port
+                    );
+                    if options.session_mode == ManagedSessionMode::Exec && !options.pty_requested {
                         let _ = options
                             .handle
-                            .extended_data(
-                                options.channel_id,
-                                1,
-                                format!("hop: target connection failed: {err}\n").into_bytes(),
-                            )
+                            .extended_data(options.channel_id, 1, format!("{line}\n").into_bytes())
                             .await;
+                    } else {
+                        let formatted = if options.pty_requested {
+                            format!("\r\n{line}\r\n")
+                        } else {
+                            format!("{line}\n")
+                        };
+                        let _ = options
+                            .handle
+                            .data(options.channel_id, formatted.into_bytes())
+                            .await;
+                    }
+                    if !exit_reported {
                         let _ = options
                             .handle
                             .exit_status_request(options.channel_id, 255)
                             .await;
                     }
-                } else {
-                    let _ = options
-                        .handle
-                        .data(
-                            options.channel_id,
-                            format!("\r\ndirect connection failed: {err}\r\n").into_bytes(),
-                        )
-                        .await;
                 }
             } else if parent_closed && !exit_reported {
                 let _ = options
@@ -681,6 +854,90 @@ async fn run_managed_bridge(
             let _ = options.handle.close(options.channel_id).await;
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorAck {
+    ReturnToMenu,
+    Quit,
+    Disconnected,
+}
+
+async fn wait_for_error_ack(
+    inbound: &mut mpsc::UnboundedReceiver<BridgeInput>,
+    client_closed_rx: &mut watch::Receiver<()>,
+) -> ErrorAck {
+    loop {
+        tokio::select! {
+            _ = client_closed_rx.changed() => return ErrorAck::Disconnected,
+            input = inbound.recv() => {
+                match input {
+                    Some(BridgeInput::Data(bytes)) => {
+                        for &byte in &bytes {
+                            match byte {
+                                b'\r' | b'\n' | 0x1b => return ErrorAck::ReturnToMenu,
+                                b'q' | b'Q' | 0x03 | 0x04 => return ErrorAck::Quit,
+                                _ => {}
+                            }
+                        }
+                    }
+                    Some(BridgeInput::Eof) | None => return ErrorAck::Disconnected,
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn classify_connect_failure(err: &anyhow::Error) -> (&'static str, String) {
+    let raw = format!("{err:#}");
+    let sanitized = raw.replace(['\r', '\n'], " ");
+    let reason: String = sanitized.trim().chars().take(512).collect();
+    let stage = if reason.contains("target not authorized") {
+        "authorization"
+    } else if reason.contains("credential")
+        || reason.contains("private key")
+        || reason.contains("passphrase")
+    {
+        "credential"
+    } else if reason.contains("via_asset")
+        || reason.contains("jump host")
+        || reason.contains("jump tunnel")
+        || reason.contains("jump forward via")
+    {
+        "jump-chain"
+    } else if reason.contains("host key") {
+        "host-key-verify"
+    } else if reason.contains("authentication failed") {
+        "authentication"
+    } else if reason.contains("SSH handshake") {
+        "ssh-handshake"
+    } else if reason.contains("open target SSH session")
+        || reason.contains("request target PTY")
+        || reason.contains("start target shell")
+        || reason.contains("exec")
+        || reason.contains("sftp")
+    {
+        "session-open"
+    } else if reason.contains("connect ") || reason.contains("timed out") {
+        "tcp-connect"
+    } else {
+        "connect"
+    };
+    (stage, reason)
+}
+
+fn format_connect_error_banner(asset: &Asset, err: &anyhow::Error, pty: bool) -> String {
+    let (stage, reason) = classify_connect_failure(err);
+    let nl = if pty { "\r\n" } else { "\n" };
+    format!(
+        "{nl}[Hop] Connection failed{nl}\
+Target: {} ({}:{}){nl}\
+Stage:  {stage}{nl}\
+Reason: {reason}{nl}\
+{nl}\
+Press Enter to return to Hop menu (or 'q' to quit)...{nl}",
+        asset.name, asset.hostname, asset.port
+    )
 }
 
 fn health_error_message(err: &impl std::fmt::Display) -> String {

@@ -327,18 +327,26 @@ pub async fn connect_asset_shell(
     db: Catalog,
     master_key: Arc<MasterKey>,
     asset: &Asset,
-    term: &str,
-    width: u32,
-    height: u32,
+    pty: Option<(&str, u32, u32)>,
     timeout: Duration,
 ) -> Result<ManagedTarget> {
     let client = connect_authenticated_asset(db, master_key, asset, timeout).await?;
-    let channel = client.session.channel_open_session().await?;
-    let term = sanitize_pty_term(term);
+    let channel = client
+        .session
+        .channel_open_session()
+        .await
+        .context("open target SSH session channel")?;
+    if let Some((term, width, height)) = pty {
+        let term = sanitize_pty_term(term);
+        channel
+            .request_pty(false, &term, width, height, 0, 0, &[])
+            .await
+            .context("request target PTY")?;
+    }
     channel
-        .request_pty(false, &term, width, height, 0, 0, &[])
-        .await?;
-    channel.request_shell(false).await?;
+        .request_shell(false)
+        .await
+        .context("start target shell")?;
     Ok(ManagedTarget { client, channel })
 }
 
@@ -483,10 +491,40 @@ where
         hostname: asset.hostname.clone(),
         port: asset.port,
     };
-    let mut session =
-        tokio::time::timeout(timeout, client::connect_stream(config, stream, handler))
-            .await
-            .context("target SSH handshake timed out")??;
+    let mut session = match tokio::time::timeout(
+        timeout,
+        client::connect_stream(config, stream, handler),
+    )
+    .await
+    {
+        Ok(Ok(session)) => session,
+        Ok(Err(err)) => {
+            if matches!(
+                err.downcast_ref::<russh::Error>(),
+                Some(russh::Error::UnknownKey)
+            ) {
+                bail!(
+                    "target SSH host key verification failed for {}:{} (reset known_hosts if host key rotated)",
+                    asset.hostname,
+                    asset.port
+                );
+            }
+            return Err(err).with_context(|| {
+                format!(
+                    "target SSH handshake with {}:{} failed",
+                    asset.hostname, asset.port
+                )
+            });
+        }
+        Err(_) => {
+            bail!(
+                "target SSH handshake with {}:{} timed out after {}ms",
+                asset.hostname,
+                asset.port,
+                timeout.as_millis()
+            );
+        }
+    };
 
     match auth {
         ClientAuthMaterial::StoredCredential => {

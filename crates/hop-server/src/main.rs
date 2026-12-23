@@ -37,7 +37,16 @@ use crate::{
 #[command(
     name = "hop-server",
     version,
-    about = "Hop lightweight SSH jump server"
+    about = "Hop lightweight SSH jump server",
+    after_help = "\
+SSH ingress commands (sent by SSH clients to the running server):
+  ssh -p <port> <asset>@<host>                         Direct managed shell
+  ssh -t -p <port> <user>@<host> <asset>               Skip TUI and connect (forwards PTY & exit code)
+  ssh -p <port> <user>@<host> <asset> -- '<cmd>'       Execute command on target asset
+  ssh -p <port> <user>@<host> list [--plain | --json]  List authorized assets (no secrets)
+  ssh -p <port> <user>@<host> help                     Print SSH command reference
+  ssh -J <user>@<host>:<port> <target-user>@<asset>.hop  ProxyJump (direct-tcpip)
+  TERM=dumb ssh -p <port> <user>@<host>                Plain numbered menu (or pass --plain)"
 )]
 struct Cli {
     #[arg(long, global = true, env = "HOP_CONFIG")]

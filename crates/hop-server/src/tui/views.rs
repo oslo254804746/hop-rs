@@ -121,6 +121,10 @@ fn draw_status(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
 }
 
 fn draw_assets(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
+    if app.show_help {
+        draw_help_panel(frame, area);
+        return;
+    }
     let filtered = app.filtered_assets();
     let grouped = app.grouped_items();
     let available_lines = area.height as usize;
@@ -185,10 +189,65 @@ fn draw_assets(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     frame.render_widget(Paragraph::new(lines), area);
 }
 
+fn draw_help_panel(frame: &mut Frame<'_>, area: Rect) {
+    let max_width = area.width.saturating_sub(4) as usize;
+    let title_style = Style::default()
+        .fg(Color::Yellow)
+        .add_modifier(Modifier::BOLD);
+    let label_style = Style::default().fg(Color::Cyan);
+    let text_style = Style::default().fg(Color::Gray);
+    let dim_style = Style::default().fg(Color::DarkGray);
+
+    let rows: Vec<(&str, Style)> = vec![
+        ("Direct Connect & Automation", title_style),
+        ("  ssh -p <port> <asset>@<host>", text_style),
+        ("  ssh -t -p <port> <user>@<host> <asset>", text_style),
+        (
+            "  ssh -p <port> <user>@<host> <asset> -- '<cmd>'",
+            text_style,
+        ),
+        (
+            "  ssh -p <port> <user>@<host> list [--plain | --json]",
+            text_style,
+        ),
+        ("  ssh -p <port> <user>@<host> help", text_style),
+        ("", text_style),
+        ("ProxyJump & Plain Menu", title_style),
+        (
+            "  ssh -J <user>@<host>:<port> <target-user>@<asset>.hop",
+            text_style,
+        ),
+        (
+            "  TERM=dumb ssh -p <port> <user>@<host>   (or --plain)",
+            text_style,
+        ),
+        ("", text_style),
+        ("TUI Search", title_style),
+        (
+            "  /name (fuzzy, exact match prioritized)   /tag:<t> or /#<t>",
+            label_style,
+        ),
+        ("", text_style),
+        ("Press ?, Esc, or Enter to return to asset list", dim_style),
+    ];
+
+    let lines: Vec<Line<'static>> = rows
+        .into_iter()
+        .take(area.height as usize)
+        .map(|(text, style)| {
+            Line::from(vec![
+                Span::raw("  "),
+                Span::styled(truncate_to_width(text, max_width), style),
+            ])
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
 fn group_line(label: &str, width: u16) -> Line<'static> {
     let content = format!(
-        "  {}",
-        truncate_to_width(label, width.saturating_sub(2) as usize)
+        "  # {}",
+        truncate_to_width(label, width.saturating_sub(4) as usize)
     );
     Line::from(Span::styled(
         content,
@@ -337,6 +396,18 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
     let key_style = Style::default().fg(Color::Cyan);
     let desc_style = Style::default().fg(Color::DarkGray);
 
+    if app.show_help {
+        let line = Line::from(vec![
+            Span::raw("  "),
+            Span::styled("? / Esc / Enter", key_style),
+            Span::styled(" close  ", desc_style),
+            Span::styled("q", key_style),
+            Span::styled(" quit", desc_style),
+        ]);
+        frame.render_widget(Paragraph::new(line), area);
+        return;
+    }
+
     let mut spans = vec![
         Span::raw("  "),
         Span::styled("Enter", key_style),
@@ -351,6 +422,8 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         spans.push(Span::styled(" refresh  ", desc_style));
         spans.push(Span::styled("r", key_style));
         spans.push(Span::styled(" probe  ", desc_style));
+        spans.push(Span::styled("?", key_style));
+        spans.push(Span::styled(" help  ", desc_style));
     }
     if app.searching {
         spans.push(Span::styled("Esc", key_style));
@@ -626,5 +699,37 @@ mod tests {
         assert!(output.contains("Ctrl+C"));
         assert!(output.contains("clear"));
         assert!(!output.contains("refresh"));
+    }
+
+    #[test]
+    fn group_header_uses_hash_prefix_to_distinguish_from_same_named_asset() {
+        let mut item = tagged_asset("openwrt", &["openwrt"]);
+        item.credential_id = Some("cred-1".to_string());
+        let app = TuiApp::new(vec![item]);
+
+        let output = buffer_text(&app, 80, 12);
+
+        assert!(output.contains("  # openwrt"));
+        assert!(output.contains("▸ openwrt"));
+    }
+
+    #[test]
+    fn help_panel_shows_direct_list_proxyjump_and_fits_narrow_terminal() {
+        let mut app = TuiApp::new(vec![asset("web-prod-01")]);
+        let normal = buffer_text(&app, 80, 24);
+        assert!(normal.contains("? help"));
+
+        app.show_help = true;
+        let help = buffer_text(&app, 80, 24);
+        assert!(help.contains("Direct Connect"));
+        assert!(help.contains("ssh -t -p <port> <user>@<host> <asset>"));
+        assert!(help.contains("list [--plain | --json]"));
+        assert!(help.contains("ssh -J <user>@<host>:<port>"));
+        assert!(help.contains("? / Esc / Enter close"));
+
+        let narrow = buffer_text(&app, 40, 12);
+        for line in narrow.lines() {
+            assert!(line.chars().count() <= 40, "line too wide: {line}");
+        }
     }
 }

@@ -25,8 +25,9 @@ use crate::tui::{TuiAction, TuiResources};
 use super::{
     bridge::{
         self, BridgeControl, BridgeInput, DeferredSftpBridgeOptions, ManagedBridgeOptions,
-        ManagedSessionMode, SharedChannels,
+        ManagedSessionMode, ReturnMenu, SharedChannels,
     },
+    commands::{self, HopSshCommand, PlainMenuAction, PlainMenuState},
     host_key, proxy,
     session_registry::{
         ActiveSessionRegistry, ResolvedTuiTarget, TuiSelectorGuard, TuiTargetGuard,
@@ -92,6 +93,14 @@ impl Default for PtySize {
     }
 }
 
+pub struct ProbeTaskGuard(tokio::task::AbortHandle);
+
+impl Drop for ProbeTaskGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 pub enum ChannelState {
     Tui {
         tui: Box<TuiResources>,
@@ -99,6 +108,16 @@ pub enum ChannelState {
         #[expect(
             dead_code,
             reason = "RAII guard dropped when channel leaves TUI selector state"
+        )]
+        selector_guard: TuiSelectorGuard,
+        probe_task: Option<ProbeTaskGuard>,
+    },
+    PlainMenu {
+        menu: Box<PlainMenuState>,
+        audit: ActiveTuiSession,
+        #[expect(
+            dead_code,
+            reason = "RAII guard dropped when channel leaves plain menu selector state"
         )]
         selector_guard: TuiSelectorGuard,
     },
@@ -254,10 +273,13 @@ async fn cleanup_disconnected_client(
         std::mem::take(&mut *guard)
     };
     for (_, state) in drained {
-        if let ChannelState::Tui { audit, .. } = state {
-            let session_id = audit.id().to_string();
-            let _ = audit.finish(db, "ok", None).await;
-            active_sessions.unregister(&session_id).await;
+        match state {
+            ChannelState::Tui { audit, .. } | ChannelState::PlainMenu { audit, .. } => {
+                let session_id = audit.id().to_string();
+                let _ = audit.finish(db, "ok", None).await;
+                active_sessions.unregister(&session_id).await;
+            }
+            ChannelState::Managed { .. } => {}
         }
     }
     if let Some(cached) = direct_client.lock().await.take() {
@@ -439,7 +461,7 @@ impl HopSshHandler {
         channel_id: ChannelId,
         handle: russh::server::Handle,
         asset: Asset,
-        tui: Option<TuiResources>,
+        return_menu: Option<ReturnMenu>,
         tui_target_guard: Option<TuiTargetGuard>,
         parent_closed: Option<watch::Receiver<bool>>,
         mode: ManagedSessionMode,
@@ -483,7 +505,7 @@ impl HopSshHandler {
             pty_requested: self.ptys.contains_key(&channel_id),
             command,
             session_mode: mode,
-            return_to_tui: tui.map(|tui| (self.channels.clone(), tui)),
+            return_menu: return_menu.map(|menu| (self.channels.clone(), menu)),
             tui_target_guard,
             parent_closed,
             selected_asset_cleanup,
@@ -643,6 +665,10 @@ pub(crate) fn spawn_tui_termination_watcher(
                     );
                     Some((audit, output))
                 }
+                Some(ChannelState::PlainMenu { audit, .. }) => Some((
+                    audit,
+                    format!("\r\n{TERMINATED_BY_MANAGEMENT}\r\n").into_bytes(),
+                )),
                 Some(state) => {
                     channels.insert(channel_id, state);
                     None
@@ -664,6 +690,103 @@ pub(crate) fn spawn_tui_termination_watcher(
         }
         active_sessions.unregister(&session_id).await;
     });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_tui_probe_task(
+    db: Catalog,
+    master_key: Arc<MasterKey>,
+    assets: Vec<Asset>,
+    channels: SharedChannels,
+    channel_id: ChannelId,
+    handle: russh::server::Handle,
+    timeout: Duration,
+    manual: bool,
+) -> ProbeTaskGuard {
+    let task = tokio::spawn(async move {
+        let count = assets.len();
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(16));
+        let mut join_set = JoinSet::new();
+        for asset in assets {
+            let db = db.clone();
+            let master_key = Arc::clone(&master_key);
+            let semaphore = Arc::clone(&semaphore);
+            join_set.spawn(async move {
+                let Ok(_permit) = semaphore.acquire_owned().await else {
+                    return None;
+                };
+                crate::probe::probe_asset(&db, Some(master_key.as_ref()), &asset, timeout)
+                    .await
+                    .ok()
+            });
+        }
+
+        while let Some(joined) = join_set.join_next().await {
+            let Ok(Some(probed)) = joined else {
+                continue;
+            };
+            let rendered = {
+                let mut guard = channels.lock().await;
+                if let Some(ChannelState::Tui { tui, .. }) = guard.get_mut(&channel_id) {
+                    if tui.update_asset_health(&probed) {
+                        tui.render().ok()
+                    } else {
+                        None
+                    }
+                } else {
+                    return;
+                }
+            };
+            if let Some(bytes) = rendered {
+                if !bytes.is_empty() && handle.data(channel_id, bytes).await.is_err() {
+                    return;
+                }
+            }
+        }
+
+        if manual {
+            let rendered = {
+                let mut guard = channels.lock().await;
+                if let Some(ChannelState::Tui { tui, .. }) = guard.get_mut(&channel_id) {
+                    tui.app.status_notice = Some(format!("Probed {count} asset(s)"));
+                    tui.render().ok()
+                } else {
+                    None
+                }
+            };
+            if let Some(bytes) = rendered {
+                if !bytes.is_empty() {
+                    let _ = handle.data(channel_id, bytes).await;
+                }
+            }
+        }
+    });
+    ProbeTaskGuard(task.abort_handle())
+}
+
+fn send_exec_reply(
+    session: &mut Session,
+    channel: ChannelId,
+    pty_requested: bool,
+    is_stderr: bool,
+    text: &str,
+    exit_code: u32,
+) -> Result<()> {
+    session.channel_success(channel)?;
+    if !text.is_empty() {
+        if pty_requested {
+            let normalized = text.replace("\r\n", "\n").replace('\n', "\r\n");
+            session.data(channel, normalized.into_bytes())?;
+        } else if is_stderr {
+            session.extended_data(channel, 1, text.as_bytes().to_vec())?;
+        } else {
+            session.data(channel, text.as_bytes().to_vec())?;
+        }
+    }
+    session.exit_status_request(channel, exit_code)?;
+    session.eof(channel)?;
+    session.close(channel)?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1001,8 +1124,8 @@ impl server::Handler for HopSshHandler {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        session.channel_success(channel)?;
         if let Some(asset) = self.direct_asset.clone() {
+            session.channel_success(channel)?;
             self.start_managed(
                 channel,
                 session.handle(),
@@ -1017,10 +1140,51 @@ impl server::Handler for HopSshHandler {
             return Ok(());
         }
         let auth = self.auth_info().context("missing authenticated key")?;
+        let pty_requested = self.ptys.contains_key(&channel);
+        let use_plain = !pty_requested
+            || self
+                .pty_terms
+                .get(&channel)
+                .is_some_and(|term| term.eq_ignore_ascii_case("dumb"));
+        if use_plain {
+            let assets = self.db.list_assets_for_key(&auth.key_id).await?;
+            let audit = self.start_tui_session().await?;
+            let menu = PlainMenuState::new(assets, pty_requested);
+            let initial = menu.render_menu();
+            let session_id = audit.id().to_string();
+            let selector_guard = self
+                .active_sessions
+                .register_tui_selector(&auth.key_id, self.peer_ip);
+            let (terminate_tx, terminate_rx) = mpsc::unbounded_channel();
+            self.channels.lock().await.insert(
+                channel,
+                ChannelState::PlainMenu {
+                    menu: Box::new(menu),
+                    audit,
+                    selector_guard,
+                },
+            );
+            spawn_tui_termination_watcher(
+                self.db.clone(),
+                self.active_sessions.clone(),
+                session_id.clone(),
+                self.channels.clone(),
+                channel,
+                session.handle(),
+                terminate_rx,
+            );
+            self.active_sessions
+                .register(session_id, terminate_tx)
+                .await;
+            session.channel_success(channel)?;
+            send_tui_output(session, channel, initial)?;
+            return Ok(());
+        }
+
         let assets = self.db.list_assets_for_key(&auth.key_id).await?;
         let size = self.pty_size(channel);
-        let mut tui = TuiResources::new(size.width, size.height, assets)?;
-        send_tui_output(session, channel, tui.enter_screen()?)?;
+        let mut tui = TuiResources::new(size.width, size.height, assets.clone())?;
+        let initial = tui.enter_screen()?;
         let audit = self.start_tui_session().await?;
         let session_id = audit.id().to_string();
         let selector_guard = self
@@ -1033,6 +1197,7 @@ impl server::Handler for HopSshHandler {
                 tui: Box::new(tui),
                 audit,
                 selector_guard,
+                probe_task: None,
             },
         );
         spawn_tui_termination_watcher(
@@ -1047,6 +1212,24 @@ impl server::Handler for HopSshHandler {
         self.active_sessions
             .register(session_id, terminate_tx)
             .await;
+        session.channel_success(channel)?;
+        send_tui_output(session, channel, initial)?;
+        if !assets.is_empty() {
+            let guard = spawn_tui_probe_task(
+                self.db.clone(),
+                Arc::clone(&self.master_key),
+                assets,
+                self.channels.clone(),
+                channel,
+                session.handle(),
+                self.config.connect_timeout(),
+                false,
+            );
+            let mut channels = self.channels.lock().await;
+            if let Some(ChannelState::Tui { probe_task, .. }) = channels.get_mut(&channel) {
+                *probe_task = Some(guard);
+            }
+        }
         Ok(())
     }
 
@@ -1056,17 +1239,243 @@ impl server::Handler for HopSshHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let has_local_tui = self
-            .channels
-            .lock()
-            .await
-            .values()
-            .any(|state| matches!(state, ChannelState::Tui { .. }));
+        let pty_requested = self.ptys.contains_key(&channel);
+        if let Some((asset, parent_closed)) = self.effective_managed_target() {
+            if !accepts_managed_ssh_asset(Some(&asset)) {
+                session.channel_failure(channel)?;
+                return Ok(());
+            }
+            if self
+                .start_managed(
+                    channel,
+                    session.handle(),
+                    asset,
+                    None,
+                    None,
+                    parent_closed,
+                    ManagedSessionMode::Exec,
+                    Some(data.to_vec()),
+                )
+                .await
+                .is_err()
+            {
+                session.channel_failure(channel)?;
+                return Ok(());
+            }
+            session.channel_success(channel)?;
+            return Ok(());
+        }
+
+        let Some(auth) = self.auth_info() else {
+            session.channel_failure(channel)?;
+            return Ok(());
+        };
+
+        let has_local_tui = self.channels.lock().await.values().any(|state| {
+            matches!(
+                state,
+                ChannelState::Tui { .. } | ChannelState::PlainMenu { .. }
+            )
+        });
         let wait_timeout = if has_local_tui {
             Duration::ZERO
         } else {
             TUI_SFTP_WAIT_TIMEOUT
         };
+
+        match commands::parse_ssh_command(data) {
+            Err(usage_err) => {
+                send_exec_reply(
+                    session,
+                    channel,
+                    pty_requested,
+                    true,
+                    &format!("{usage_err}\n"),
+                    2,
+                )?;
+                return Ok(());
+            }
+            Ok(Some(HopSshCommand::Help)) => {
+                send_exec_reply(
+                    session,
+                    channel,
+                    pty_requested,
+                    false,
+                    &commands::format_ssh_help(),
+                    0,
+                )?;
+                return Ok(());
+            }
+            Ok(Some(HopSshCommand::List(format))) => {
+                let assets = self.db.list_assets_for_key(&auth.key_id).await?;
+                let rendered = commands::format_asset_list(&assets, format)?;
+                send_exec_reply(session, channel, pty_requested, false, &rendered, 0)?;
+                return Ok(());
+            }
+            Ok(Some(HopSshCommand::PlainMenu)) => {
+                let assets = self.db.list_assets_for_key(&auth.key_id).await?;
+                let audit = self.start_tui_session().await?;
+                let menu = PlainMenuState::new(assets, pty_requested);
+                let initial = menu.render_menu();
+                let session_id = audit.id().to_string();
+                let selector_guard = self
+                    .active_sessions
+                    .register_tui_selector(&auth.key_id, self.peer_ip);
+                let (terminate_tx, terminate_rx) = mpsc::unbounded_channel();
+                self.channels.lock().await.insert(
+                    channel,
+                    ChannelState::PlainMenu {
+                        menu: Box::new(menu),
+                        audit,
+                        selector_guard,
+                    },
+                );
+                spawn_tui_termination_watcher(
+                    self.db.clone(),
+                    self.active_sessions.clone(),
+                    session_id.clone(),
+                    self.channels.clone(),
+                    channel,
+                    session.handle(),
+                    terminate_rx,
+                );
+                self.active_sessions
+                    .register(session_id, terminate_tx)
+                    .await;
+                session.channel_success(channel)?;
+                send_tui_output(session, channel, initial)?;
+                return Ok(());
+            }
+            Ok(Some(HopSshCommand::Target {
+                asset: target_name,
+                remote_command,
+            })) => {
+                if let Some(asset) = self
+                    .db
+                    .find_direct_asset_for_key(&auth.key_id, &target_name)
+                    .await?
+                {
+                    if !accepts_managed_ssh_asset(Some(&asset)) {
+                        audit_denied_attempt(
+                            &self.db,
+                            &auth,
+                            "exec",
+                            DenialReason::TargetNotManagedSsh,
+                            Some(asset.id.clone()),
+                            Some(asset.name.clone()),
+                            Some(asset.hostname.clone()),
+                            Some(asset.port),
+                            self.client_ip.clone(),
+                        )
+                        .await;
+                        let hint = if asset.protocol == hop_core::ASSET_PROTOCOL_TCP {
+                            format!(
+                                "hop: asset '{}' is TCP-only; use ssh -N -L <local>:{}.hop:{} -p <port> <user>@<host>\n",
+                                asset.name, asset.name, asset.port
+                            )
+                        } else {
+                            format!(
+                                "hop: asset '{}' has no managed credential; use ProxyJump: ssh -J <user>@<host>:<port> <target-user>@{}.hop\n",
+                                asset.name, asset.name
+                            )
+                        };
+                        send_exec_reply(session, channel, pty_requested, true, &hint, 1)?;
+                        return Ok(());
+                    }
+                    let (mode, cmd) = match remote_command {
+                        Some(cmd) => (ManagedSessionMode::Exec, Some(cmd)),
+                        None => (ManagedSessionMode::Direct, None),
+                    };
+                    if self
+                        .start_managed(
+                            channel,
+                            session.handle(),
+                            asset,
+                            None,
+                            None,
+                            None,
+                            mode,
+                            cmd,
+                        )
+                        .await
+                        .is_err()
+                    {
+                        send_exec_reply(
+                            session,
+                            channel,
+                            pty_requested,
+                            true,
+                            "hop: target not authorized\n",
+                            1,
+                        )?;
+                        return Ok(());
+                    }
+                    session.channel_success(channel)?;
+                    return Ok(());
+                }
+
+                if let Some((asset, parent_closed)) =
+                    self.resolve_channel_managed_target(wait_timeout).await?
+                {
+                    if !accepts_managed_ssh_asset(Some(&asset)) {
+                        session.channel_failure(channel)?;
+                        return Ok(());
+                    }
+                    if self
+                        .start_managed(
+                            channel,
+                            session.handle(),
+                            asset,
+                            None,
+                            None,
+                            parent_closed,
+                            ManagedSessionMode::Exec,
+                            Some(data.to_vec()),
+                        )
+                        .await
+                        .is_err()
+                    {
+                        session.channel_failure(channel)?;
+                        return Ok(());
+                    }
+                    session.channel_success(channel)?;
+                    return Ok(());
+                }
+
+                if let Ok(all_assets) = self.db.list_assets().await {
+                    if let Some(found) = all_assets
+                        .into_iter()
+                        .find(|a| a.name == target_name || a.hostname == target_name)
+                    {
+                        audit_denied_attempt(
+                            &self.db,
+                            &auth,
+                            "exec",
+                            DenialReason::TargetNotAuthorized,
+                            Some(found.id),
+                            Some(found.name),
+                            Some(found.hostname),
+                            Some(found.port),
+                            self.client_ip.clone(),
+                        )
+                        .await;
+                    }
+                }
+                send_exec_reply(
+                    session,
+                    channel,
+                    pty_requested,
+                    true,
+                    &format!(
+                        "hop: unknown or unauthorized target '{target_name}'. Run 'list' or 'help' for usage.\n"
+                    ),
+                    1,
+                )?;
+                return Ok(());
+            }
+            Ok(None) => {}
+        }
+
         let Some((asset, parent_closed)) =
             self.resolve_channel_managed_target(wait_timeout).await?
         else {
@@ -1077,7 +1486,6 @@ impl server::Handler for HopSshHandler {
             session.channel_failure(channel)?;
             return Ok(());
         }
-
         if self
             .start_managed(
                 channel,
@@ -1110,12 +1518,12 @@ impl server::Handler for HopSshHandler {
             return Ok(());
         }
 
-        let has_local_tui = self
-            .channels
-            .lock()
-            .await
-            .values()
-            .any(|state| matches!(state, ChannelState::Tui { .. }));
+        let has_local_tui = self.channels.lock().await.values().any(|state| {
+            matches!(
+                state,
+                ChannelState::Tui { .. } | ChannelState::PlainMenu { .. }
+            )
+        });
         if self.effective_managed_target().is_none() && has_local_tui {
             let Some(auth) = self.auth_info() else {
                 session.channel_failure(channel)?;
@@ -1183,33 +1591,46 @@ impl server::Handler for HopSshHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let mut connect: Option<(Asset, TuiResources, Option<TuiTargetGuard>)> = None;
+        let mut connect: Option<(Asset, ReturnMenu, Option<TuiTargetGuard>)> = None;
         let mut finish_tui: Option<(ActiveTuiSession, &'static str, Option<String>)> = None;
         let mut refresh_tui = false;
+        let mut refresh_plain = false;
         let mut probe_tui = false;
         let mut close = false;
         let mut output = Vec::new();
         {
             let mut channels = self.channels.lock().await;
+            enum LocalAction {
+                Tui(TuiAction),
+                Plain(PlainMenuAction),
+                None,
+            }
             let action = if let Some(state) = channels.get_mut(&channel) {
                 match state {
                     ChannelState::Tui { tui, .. } => {
                         let (action, mut rendered) = tui.handle_bytes(data)?;
                         output.append(&mut rendered);
-                        Some(action)
+                        LocalAction::Tui(action)
+                    }
+                    ChannelState::PlainMenu { menu, .. } => {
+                        let (action, mut rendered) = menu.handle_bytes(data);
+                        output.append(&mut rendered);
+                        LocalAction::Plain(action)
                     }
                     ChannelState::Managed { control } => {
                         let _ = control.input.send(BridgeInput::Data(data.to_vec()));
-                        None
+                        LocalAction::None
                     }
                 }
             } else {
-                None
+                LocalAction::None
             };
 
             match action {
-                Some(TuiAction::None) | None => {}
-                Some(TuiAction::Quit) => {
+                LocalAction::None
+                | LocalAction::Tui(TuiAction::None)
+                | LocalAction::Plain(PlainMenuAction::None) => {}
+                LocalAction::Tui(TuiAction::Quit) => {
                     if let Some(ChannelState::Tui { mut tui, audit, .. }) =
                         channels.remove(&channel)
                     {
@@ -1218,28 +1639,42 @@ impl server::Handler for HopSshHandler {
                     }
                     close = true;
                 }
-                Some(TuiAction::Refresh) => {
+                LocalAction::Plain(PlainMenuAction::Quit) => {
+                    if let Some(ChannelState::PlainMenu { audit, .. }) = channels.remove(&channel) {
+                        finish_tui = Some((audit, "ok", None));
+                    }
+                    close = true;
+                }
+                LocalAction::Tui(TuiAction::Refresh) => {
                     refresh_tui = true;
                 }
-                Some(TuiAction::ProbeAll) => {
+                LocalAction::Plain(PlainMenuAction::Refresh) => {
+                    refresh_plain = true;
+                }
+                LocalAction::Tui(TuiAction::ProbeAll) => {
                     if let Some(ChannelState::Tui { tui, .. }) = channels.get_mut(&channel) {
                         tui.app.status_notice = Some("Probing authorized assets...".to_string());
                         output.append(&mut tui.render()?);
                         probe_tui = true;
                     }
                 }
-                Some(TuiAction::Connect(asset)) => {
-                    if asset.credential_id.is_none() {
+                LocalAction::Tui(TuiAction::Connect(asset)) => {
+                    if !accepts_managed_ssh_asset(Some(&asset)) {
                         if let Some(ChannelState::Tui { tui, .. }) = channels.get_mut(&channel) {
-                            tui.app.status_notice = Some(
-                                "Asset has no managed credential; use ProxyJump instead."
-                                    .to_string(),
-                            );
+                            tui.app.status_notice =
+                                Some(if asset.protocol == hop_core::ASSET_PROTOCOL_TCP {
+                                    "TCP asset has no shell; use ssh -N -L port forwarding."
+                                        .to_string()
+                                } else {
+                                    "Asset has no managed credential; use ProxyJump instead."
+                                        .to_string()
+                                });
                             output.append(&mut tui.render()?);
                         }
-                    } else if let Some(ChannelState::Tui { mut tui, audit, .. }) =
+                    } else if let Some(ChannelState::Tui { tui, audit, .. }) =
                         channels.remove(&channel)
                     {
+                        let mut tui = tui;
                         let target_guard = self.auth_info().map(|auth| {
                             let (guard, parent_closed) = self.active_sessions.select_tui_target(
                                 &auth.key_id,
@@ -1258,7 +1693,48 @@ impl server::Handler for HopSshHandler {
                         });
                         output.append(&mut tui.leave_screen()?);
                         finish_tui = Some((audit, "connected", None));
-                        connect = Some((*asset, *tui, target_guard));
+                        connect = Some((*asset, ReturnMenu::Tui(tui), target_guard));
+                    }
+                }
+                LocalAction::Plain(PlainMenuAction::Connect(asset)) => {
+                    if !accepts_managed_ssh_asset(Some(&asset)) {
+                        if let Some(ChannelState::PlainMenu { menu, .. }) =
+                            channels.get_mut(&channel)
+                        {
+                            let msg = if asset.protocol == hop_core::ASSET_PROTOCOL_TCP {
+                                format!(
+                                    "Asset '{}' is TCP-only; use ssh -N -L <local>:{}.hop:{} -p <port> <user>@<host>",
+                                    asset.name, asset.name, asset.port
+                                )
+                            } else {
+                                format!(
+                                    "Asset '{}' has no managed credential; use ProxyJump: ssh -J <user>@<host>:<port> <target-user>@{}.hop",
+                                    asset.name, asset.name
+                                )
+                            };
+                            output.append(&mut menu.format_notice(&msg));
+                        }
+                    } else if let Some(ChannelState::PlainMenu { menu, audit, .. }) =
+                        channels.remove(&channel)
+                    {
+                        let target_guard = self.auth_info().map(|auth| {
+                            let (guard, parent_closed) = self.active_sessions.select_tui_target(
+                                &auth.key_id,
+                                self.peer_ip,
+                                (*asset).clone(),
+                            );
+                            *self
+                                .selected_target
+                                .lock()
+                                .expect("selected_target mutex poisoned") =
+                                Some(ResolvedTuiTarget {
+                                    asset: (*asset).clone(),
+                                    parent_closed,
+                                });
+                            guard
+                        });
+                        finish_tui = Some((audit, "connected", None));
+                        connect = Some((*asset, ReturnMenu::Plain(menu), target_guard));
                     }
                 }
             }
@@ -1280,40 +1756,36 @@ impl server::Handler for HopSshHandler {
                 }
             }
         }
+        if refresh_plain {
+            if let Some(auth) = self.auth_info() {
+                if let Ok(fresh) = self.db.list_assets_for_key(&auth.key_id).await {
+                    let mut channels = self.channels.lock().await;
+                    if let Some(ChannelState::PlainMenu { menu, .. }) = channels.get_mut(&channel) {
+                        menu.set_assets(fresh);
+                        output.append(&mut menu.render_menu());
+                    }
+                }
+            }
+        }
         send_tui_output(session, channel, output)?;
         if probe_tui {
             if let Some(auth) = self.auth_info() {
-                let db = self.db.clone();
-                let master_key = Arc::clone(&self.master_key);
-                let channels = self.channels.clone();
-                let handle = session.handle();
-                let timeout = self.config.connect_timeout();
-                tokio::spawn(async move {
-                    let Ok(assets) = db.list_assets_for_key(&auth.key_id).await else {
-                        return;
-                    };
-                    let count = assets.len();
-                    let _ =
-                        crate::probe::probe_assets(&db, Some(master_key), &assets, timeout).await;
-                    let Ok(fresh) = db.list_assets_for_key(&auth.key_id).await else {
-                        return;
-                    };
-                    let rendered = {
-                        let mut guard = channels.lock().await;
-                        if let Some(ChannelState::Tui { tui, .. }) = guard.get_mut(&channel) {
-                            tui.set_assets(fresh);
-                            tui.app.status_notice = Some(format!("Probed {count} asset(s)"));
-                            tui.render().ok()
-                        } else {
-                            None
-                        }
-                    };
-                    if let Some(bytes) = rendered {
-                        if !bytes.is_empty() {
-                            let _ = handle.data(channel, bytes).await;
-                        }
+                if let Ok(assets) = self.db.list_assets_for_key(&auth.key_id).await {
+                    let guard = spawn_tui_probe_task(
+                        self.db.clone(),
+                        Arc::clone(&self.master_key),
+                        assets,
+                        self.channels.clone(),
+                        channel,
+                        session.handle(),
+                        self.config.connect_timeout(),
+                        true,
+                    );
+                    let mut channels = self.channels.lock().await;
+                    if let Some(ChannelState::Tui { probe_task, .. }) = channels.get_mut(&channel) {
+                        *probe_task = Some(guard);
                     }
-                });
+                }
             }
         }
         if let Some((audit, status, error)) = finish_tui {
@@ -1326,7 +1798,7 @@ impl server::Handler for HopSshHandler {
             session.eof(channel)?;
             session.close(channel)?;
         }
-        if let Some((asset, tui, target_guard)) = connect {
+        if let Some((asset, return_menu, target_guard)) = connect {
             if let Some(cached) = self.direct_client.lock().await.take() {
                 cached.disconnect("switching tui target").await;
             }
@@ -1334,7 +1806,7 @@ impl server::Handler for HopSshHandler {
                 channel,
                 session.handle(),
                 asset,
-                Some(tui),
+                Some(return_menu),
                 target_guard,
                 None,
                 ManagedSessionMode::Tui,
@@ -1367,6 +1839,11 @@ impl server::Handler for HopSshHandler {
                         finish_tui = Some(audit);
                     }
                 }
+                Some(ChannelState::PlainMenu { .. }) => {
+                    if let Some(ChannelState::PlainMenu { audit, .. }) = channels.remove(&channel) {
+                        finish_tui = Some(audit);
+                    }
+                }
                 None => {}
             }
         }
@@ -1384,13 +1861,21 @@ impl server::Handler for HopSshHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         let state = self.channels.lock().await.remove(&channel);
-        if let Some(ChannelState::Tui { mut tui, audit, .. }) = state {
-            if let Ok(output) = tui.leave_screen() {
-                let _ = send_tui_output(session, channel, output);
+        match state {
+            Some(ChannelState::Tui { mut tui, audit, .. }) => {
+                if let Ok(output) = tui.leave_screen() {
+                    let _ = send_tui_output(session, channel, output);
+                }
+                let session_id = audit.id().to_string();
+                let _ = audit.finish(&self.db, "ok", None).await;
+                self.active_sessions.unregister(&session_id).await;
             }
-            let session_id = audit.id().to_string();
-            let _ = audit.finish(&self.db, "ok", None).await;
-            self.active_sessions.unregister(&session_id).await;
+            Some(ChannelState::PlainMenu { audit, .. }) => {
+                let session_id = audit.id().to_string();
+                let _ = audit.finish(&self.db, "ok", None).await;
+                self.active_sessions.unregister(&session_id).await;
+            }
+            Some(ChannelState::Managed { .. }) | None => {}
         }
         Ok(())
     }
@@ -1416,6 +1901,7 @@ impl server::Handler for HopSshHandler {
                     let output = tui.resize(size.width, size.height)?;
                     send_tui_output(session, channel, output)?;
                 }
+                ChannelState::PlainMenu { .. } => {}
                 ChannelState::Managed { control } => {
                     let _ = control.resize.send(size);
                 }
@@ -3435,5 +3921,713 @@ mod tests {
             .await
             .ok();
         hop_task.abort();
+    }
+
+    async fn spawn_test_hop(
+        db: Catalog,
+        master_key: Arc<MasterKey>,
+        connect_timeout: u64,
+    ) -> (
+        SocketAddr,
+        watch::Sender<bool>,
+        tempfile::TempDir,
+        tokio::task::JoinHandle<Result<()>>,
+    ) {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hop_addr = probe.local_addr().unwrap();
+        drop(probe);
+        let temp = tempfile::tempdir().unwrap();
+        let config = HopConfig {
+            listen: hop_addr.to_string(),
+            data_dir: temp.path().to_path_buf(),
+            ssh: hop_core::config::SshConfig {
+                banner: String::new(),
+                keepalive_interval: 0,
+                connect_timeout,
+                ..hop_core::config::SshConfig::default()
+            },
+            ..HopConfig::default()
+        };
+        let (shutdown_tx, shutdown) = watch::channel(false);
+        let task = tokio::spawn(serve_ssh_with_shutdown(
+            hop_addr,
+            config,
+            db,
+            master_key,
+            ActiveSessionRegistry::default(),
+            shutdown,
+        ));
+        (hop_addr, shutdown_tx, temp, task)
+    }
+
+    async fn connect_test_hop(
+        hop_addr: SocketAddr,
+        user: &str,
+        client_key: &Arc<russh::keys::PrivateKey>,
+    ) -> russh::client::Handle<AcceptAnyServerKey> {
+        let mut client = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match russh::client::connect(
+                    Arc::new(russh::client::Config::default()),
+                    hop_addr,
+                    AcceptAnyServerKey,
+                )
+                .await
+                {
+                    Ok(client) => break Some(client),
+                    Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                }
+            }
+        })
+        .await
+        .expect("Hop SSH server did not start")
+        .expect("Hop SSH client failed");
+        let hash_alg = client.best_supported_rsa_hash().await.unwrap().flatten();
+        let auth = client
+            .authenticate_publickey(
+                user,
+                PrivateKeyWithHashAlg::new(Arc::clone(client_key), hash_alg),
+            )
+            .await
+            .unwrap();
+        assert!(auth.success());
+        client
+    }
+
+    fn strip_ansi(input: &str) -> String {
+        let mut out = String::with_capacity(input.len());
+        let mut chars = input.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    async fn add_password_credential(
+        db: &Catalog,
+        master_key: &MasterKey,
+        id: &str,
+        secret: &str,
+    ) -> hop_core::Credential {
+        db.add_credential(NewCredential {
+            id: Some(id.to_string()),
+            name: format!("cred-{id}"),
+            username: "target-user".to_string(),
+            auth_type: AuthType::Password,
+            password_enc: Some(
+                encrypt_envelope(master_key, &format!("{id}:password"), secret.as_bytes()).unwrap(),
+            ),
+            private_key_enc: None,
+            passphrase_enc: None,
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn tui_first_frame_renders_immediately_without_waiting_for_slow_probe_and_backfills_health(
+    ) {
+        let mut target = ExecTargetServer::default();
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_config = Arc::new(server::Config {
+            auth_rejection_time: Duration::ZERO,
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            keys: vec![
+                russh::keys::PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519).unwrap(),
+            ],
+            ..Default::default()
+        });
+        let target_task =
+            tokio::spawn(
+                async move { target.run_on_socket(target_config, &target_listener).await },
+            );
+
+        // Slow listener holds TCP socket open without sending any SSH banner.
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let slow_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((socket, _)) = slow_listener.accept().await {
+                held.push(socket);
+            }
+        });
+
+        let db = Catalog::in_memory().await.unwrap();
+        let master_key = Arc::new(MasterKey::from_bytes([31; 32]));
+        let cred = add_password_credential(&db, &master_key, "fast-cred", "target-password").await;
+
+        let mut tcp = NewAsset::new("a-tcp", "127.0.0.1", 65001);
+        tcp.protocol = hop_core::ASSET_PROTOCOL_TCP.to_string();
+        tcp.tags = vec!["01".to_string()];
+        db.add_asset(tcp).await.unwrap();
+
+        let mut fast = NewAsset::new(
+            "fast-host",
+            target_addr.ip().to_string(),
+            i64::from(target_addr.port()),
+        );
+        fast.tags = vec!["02".to_string()];
+        fast.credential_id = Some(cred.id.clone());
+        db.add_asset(fast).await.unwrap();
+
+        let mut slow = NewAsset::new(
+            "slow-host",
+            slow_addr.ip().to_string(),
+            i64::from(slow_addr.port()),
+        );
+        slow.tags = vec!["03".to_string()];
+        slow.credential_id = Some(cred.id);
+        db.add_asset(slow).await.unwrap();
+
+        let client_key =
+            Arc::new(russh::keys::PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519).unwrap());
+        let client_public_key = client_key.public_key();
+        db.add_authorized_key(NewAuthorizedKey::new(
+            "auto-client",
+            client_public_key.to_openssh().unwrap(),
+            key_fingerprint(client_public_key),
+        ))
+        .await
+        .unwrap();
+
+        let (hop_addr, _shutdown_tx, _temp, hop_task) =
+            spawn_test_hop(db.clone(), master_key, 5).await;
+        let client = connect_test_hop(hop_addr, "hop", &client_key).await;
+        let mut ch = client.channel_open_session().await.unwrap();
+        ch.request_pty(true, "xterm-256color", 100, 30, 0, 0, &[])
+            .await
+            .unwrap();
+        ch.request_shell(true).await.unwrap();
+
+        let started = std::time::Instant::now();
+        let mut buf = Vec::new();
+        tokio::time::timeout(Duration::from_millis(500), async {
+            while let Some(msg) = ch.wait().await {
+                if let ChannelMsg::Data { data } = msg {
+                    buf.extend_from_slice(&data);
+                    if buf
+                        .windows(b"\x1b[?2026l".len())
+                        .any(|w| w == b"\x1b[?2026l")
+                    {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("first TUI frame must render all assets before slow probe finishes");
+        assert!(started.elapsed() < Duration::from_millis(500));
+        let first_frame = strip_ansi(&String::from_utf8_lossy(&buf));
+        assert!(
+            first_frame.contains("a-tcp"),
+            "missing a-tcp: {first_frame}"
+        );
+        assert!(
+            first_frame.contains("▸ fast-host"),
+            "first frame should highlight fast-host: {first_frame}"
+        );
+        assert!(
+            first_frame.contains("slow-host"),
+            "missing slow-host: {first_frame}"
+        );
+        assert!(
+            first_frame.contains("? help"),
+            "missing ? help footer: {first_frame}"
+        );
+
+        // Move cursor down to slow-host while probing runs and wait for fast-host latency backfill.
+        ch.data(&b"\x1b[B"[..]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut probe_buf = Vec::new();
+            while let Some(msg) = ch.wait().await {
+                if let ChannelMsg::Data { data } = msg {
+                    probe_buf.extend_from_slice(&data);
+                    let text = String::from_utf8_lossy(&probe_buf);
+                    if text.contains("ms") {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("fast-host latency should backfill asynchronously");
+
+        // Move back up to fast-host and confirm with LF (\n).
+        ch.data(&b"\x1b[A\n"[..]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut out = Vec::new();
+            while let Some(msg) = ch.wait().await {
+                if let ChannelMsg::Data { data } = msg {
+                    out.extend_from_slice(&data);
+                    if String::from_utf8_lossy(&out).contains("WELCOME-SHELL") {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("LF confirmation should connect to fast-host");
+
+        client
+            .disconnect(russh::Disconnect::ByApplication, "done", "en")
+            .await
+            .ok();
+        hop_task.abort();
+        target_task.abort();
+        slow_task.abort();
+    }
+
+    #[tokio::test]
+    async fn ssh_exec_target_direct_connect_forwards_pty_and_exit_code_and_enforces_acl() {
+        let mut target = ExecTargetServer::default();
+        let target_state = target.clone();
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_config = Arc::new(server::Config {
+            auth_rejection_time: Duration::ZERO,
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            keys: vec![
+                russh::keys::PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519).unwrap(),
+            ],
+            ..Default::default()
+        });
+        let target_task =
+            tokio::spawn(
+                async move { target.run_on_socket(target_config, &target_listener).await },
+            );
+
+        let db = Catalog::in_memory().await.unwrap();
+        let master_key = Arc::new(MasterKey::from_bytes([32; 32]));
+        let cred =
+            add_password_credential(&db, &master_key, "exec-direct-cred", "target-password").await;
+
+        let mut asset = NewAsset::new(
+            "target-box",
+            target_addr.ip().to_string(),
+            i64::from(target_addr.port()),
+        );
+        asset.credential_id = Some(cred.id);
+        db.add_asset(asset).await.unwrap();
+
+        let all_key =
+            Arc::new(russh::keys::PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519).unwrap());
+        let all_pub = all_key.public_key();
+        db.add_authorized_key(NewAuthorizedKey::new(
+            "all-user",
+            all_pub.to_openssh().unwrap(),
+            key_fingerprint(all_pub),
+        ))
+        .await
+        .unwrap();
+
+        let restricted_key =
+            Arc::new(russh::keys::PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519).unwrap());
+        let restricted_pub = restricted_key.public_key();
+        db.add_authorized_key_with_access(
+            NewAuthorizedKey::new(
+                "restricted-user",
+                restricted_pub.to_openssh().unwrap(),
+                key_fingerprint(restricted_pub),
+            ),
+            AssetAccessMode::Restricted,
+            &[],
+        )
+        .await
+        .unwrap();
+
+        let (hop_addr, _shutdown_tx, _temp, hop_task) =
+            spawn_test_hop(db.clone(), master_key, 5).await;
+        let client = connect_test_hop(hop_addr, "hop", &all_key).await;
+
+        // 1. Direct shell via exec `target-box` with PTY and forwarded exit code 42 on EOF.
+        let (stdout, _stderr, exit_status) =
+            run_exec_channel(&client, b"target-box", Some((111, 33)), b"").await;
+        assert!(String::from_utf8_lossy(&stdout).contains("WELCOME-SHELL"));
+        assert_eq!(exit_status, Some(42));
+        assert_eq!(target_state.ptys.lock().unwrap().as_slice(), &[(111, 33)]);
+
+        // 2. Remote command via `target-box -- uname -a`.
+        let (_, _, cmd_status) =
+            run_exec_channel(&client, b"target-box -- uname -a", None, b"").await;
+        assert_eq!(cmd_status, Some(42));
+        assert_eq!(
+            target_state.commands.lock().unwrap().as_slice(),
+            &[b"uname -a".to_vec()]
+        );
+
+        // 3. Restricted key is denied cleanly with generic message.
+        let restricted = connect_test_hop(hop_addr, "hop", &restricted_key).await;
+        let (_, stderr, denied_status) =
+            run_exec_channel(&restricted, b"target-box", None, b"").await;
+        assert_eq!(denied_status, Some(1));
+        let stderr_text = String::from_utf8_lossy(&stderr);
+        assert!(stderr_text.contains("unknown or unauthorized target"));
+
+        client
+            .disconnect(russh::Disconnect::ByApplication, "done", "en")
+            .await
+            .ok();
+        restricted
+            .disconnect(russh::Disconnect::ByApplication, "done", "en")
+            .await
+            .ok();
+        hop_task.abort();
+        target_task.abort();
+    }
+
+    #[tokio::test]
+    async fn ssh_exec_list_and_help_respect_acl_and_never_expose_secrets() {
+        let db = Catalog::in_memory().await.unwrap();
+        let master_key = Arc::new(MasterKey::from_bytes([33; 32]));
+        let secret = "super-secret-password-value";
+        let cred = add_password_credential(&db, &master_key, "secret-cred-id", secret).await;
+
+        let mut managed = NewAsset::new("openwrt", "10.0.0.1", 22);
+        managed.tags = vec!["openwrt".to_string()];
+        managed.credential_id = Some(cred.id);
+        let managed = db.add_asset(managed).await.unwrap();
+
+        let mut proxy_only = NewAsset::new("bastion", "10.0.0.2", 22);
+        proxy_only.tags = vec!["edge".to_string()];
+        db.add_asset(proxy_only).await.unwrap();
+
+        let mut tcp = NewAsset::new("db-tcp", "10.0.0.3", 5432);
+        tcp.protocol = hop_core::ASSET_PROTOCOL_TCP.to_string();
+        db.add_asset(tcp).await.unwrap();
+
+        let all_key =
+            Arc::new(russh::keys::PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519).unwrap());
+        let all_pub = all_key.public_key();
+        db.add_authorized_key(NewAuthorizedKey::new(
+            "all-key",
+            all_pub.to_openssh().unwrap(),
+            key_fingerprint(all_pub),
+        ))
+        .await
+        .unwrap();
+
+        let restricted_key =
+            Arc::new(russh::keys::PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519).unwrap());
+        let restricted_pub = restricted_key.public_key();
+        db.add_authorized_key_with_access(
+            NewAuthorizedKey::new(
+                "restricted-key",
+                restricted_pub.to_openssh().unwrap(),
+                key_fingerprint(restricted_pub),
+            ),
+            AssetAccessMode::Restricted,
+            std::slice::from_ref(&managed.id),
+        )
+        .await
+        .unwrap();
+
+        let (hop_addr, _shutdown_tx, _temp, hop_task) = spawn_test_hop(db, master_key, 5).await;
+        let all_client = connect_test_hop(hop_addr, "hop", &all_key).await;
+
+        for cmd in [
+            b"list".as_slice(),
+            b"list --plain".as_slice(),
+            b"list --json".as_slice(),
+        ] {
+            let (stdout, stderr, status) = run_exec_channel(&all_client, cmd, None, b"").await;
+            assert_eq!(status, Some(0));
+            assert!(stderr.is_empty());
+            let text = String::from_utf8_lossy(&stdout);
+            assert!(text.contains("openwrt"));
+            assert!(text.contains("bastion"));
+            assert!(text.contains("db-tcp"));
+            assert!(!text.contains(secret));
+            assert!(!text.contains("secret-cred-id"));
+            assert!(!text.contains("credential_id"));
+            if cmd == b"list --json" {
+                let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let list = parsed["assets"].as_array().unwrap();
+                assert_eq!(list.len(), 3);
+                for field in [
+                    "name",
+                    "group",
+                    "address",
+                    "protocol",
+                    "direct_connect",
+                    "proxy_jump",
+                ] {
+                    assert!(list[0].get(field).is_some(), "missing {field}");
+                }
+            }
+        }
+
+        let (help_out, _, help_status) = run_exec_channel(&all_client, b"help", None, b"").await;
+        assert_eq!(help_status, Some(0));
+        let help_text = String::from_utf8_lossy(&help_out);
+        assert!(help_text.contains("<asset>"));
+        assert!(help_text.contains("list"));
+        assert!(help_text.contains("ssh -J"));
+
+        let restricted = connect_test_hop(hop_addr, "hop", &restricted_key).await;
+        let (r_out, _, r_status) = run_exec_channel(&restricted, b"list --json", None, b"").await;
+        assert_eq!(r_status, Some(0));
+        let parsed: serde_json::Value = serde_json::from_slice(&r_out).unwrap();
+        let list = parsed["assets"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["name"], "openwrt");
+
+        all_client
+            .disconnect(russh::Disconnect::ByApplication, "done", "en")
+            .await
+            .ok();
+        restricted
+            .disconnect(russh::Disconnect::ByApplication, "done", "en")
+            .await
+            .ok();
+        hop_task.abort();
+    }
+
+    #[tokio::test]
+    async fn tui_connect_failure_stays_visible_with_target_stage_reason_until_enter() {
+        let closed_sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed_sock.local_addr().unwrap();
+        drop(closed_sock);
+
+        let db = Catalog::in_memory().await.unwrap();
+        let master_key = Arc::new(MasterKey::from_bytes([34; 32]));
+        let cred = add_password_credential(&db, &master_key, "dead-cred", "password").await;
+
+        let mut dead = NewAsset::new(
+            "dead-box",
+            closed_addr.ip().to_string(),
+            i64::from(closed_addr.port()),
+        );
+        dead.credential_id = Some(cred.id);
+        db.add_asset(dead).await.unwrap();
+
+        let client_key =
+            Arc::new(russh::keys::PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519).unwrap());
+        let client_pub = client_key.public_key();
+        db.add_authorized_key(NewAuthorizedKey::new(
+            "err-client",
+            client_pub.to_openssh().unwrap(),
+            key_fingerprint(client_pub),
+        ))
+        .await
+        .unwrap();
+
+        let (hop_addr, _shutdown_tx, _temp, hop_task) = spawn_test_hop(db, master_key, 2).await;
+        let client = connect_test_hop(hop_addr, "hop", &client_key).await;
+        let mut ch = client.channel_open_session().await.unwrap();
+        ch.request_pty(true, "xterm-256color", 100, 30, 0, 0, &[])
+            .await
+            .unwrap();
+        ch.request_shell(true).await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut buf = Vec::new();
+            while let Some(msg) = ch.wait().await {
+                if let ChannelMsg::Data { data } = msg {
+                    buf.extend_from_slice(&data);
+                    if String::from_utf8_lossy(&buf).contains("dead-box") {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("initial TUI frame");
+
+        ch.data(&b"\r"[..]).await.unwrap();
+        let mut err_buf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(msg) = ch.wait().await {
+                if let ChannelMsg::Data { data } = msg {
+                    err_buf.extend_from_slice(&data);
+                    let text = String::from_utf8_lossy(&err_buf);
+                    if text.contains("Press Enter to return") {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("connect failure banner should remain visible");
+        let err_text = String::from_utf8_lossy(&err_buf);
+        assert!(err_text.contains("dead-box"));
+        assert!(err_text.contains("tcp-connect"));
+        assert!(err_text.contains("Reason:"));
+        assert!(
+            !err_text.contains("\x1b[?1049h"),
+            "must not re-enter alt-screen before user presses Enter"
+        );
+
+        ch.data(&b"\n"[..]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut resumed = Vec::new();
+            while let Some(msg) = ch.wait().await {
+                if let ChannelMsg::Data { data } = msg {
+                    resumed.extend_from_slice(&data);
+                    let text = String::from_utf8_lossy(&resumed);
+                    if text.contains("\x1b[?1049h") && text.contains("Failed: dead-box") {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("pressing Enter should resume TUI with failure status notice");
+
+        client
+            .disconnect(russh::Disconnect::ByApplication, "done", "en")
+            .await
+            .ok();
+        hop_task.abort();
+    }
+
+    #[tokio::test]
+    async fn term_dumb_and_plain_exec_use_plain_numbered_menu_without_alt_screen() {
+        let mut target = ExecTargetServer::default();
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_config = Arc::new(server::Config {
+            auth_rejection_time: Duration::ZERO,
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            keys: vec![
+                russh::keys::PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519).unwrap(),
+            ],
+            ..Default::default()
+        });
+        let target_task =
+            tokio::spawn(
+                async move { target.run_on_socket(target_config, &target_listener).await },
+            );
+
+        let db = Catalog::in_memory().await.unwrap();
+        let master_key = Arc::new(MasterKey::from_bytes([35; 32]));
+        let cred = add_password_credential(&db, &master_key, "plain-cred", "target-password").await;
+
+        let mut asset = NewAsset::new(
+            "openwrt",
+            target_addr.ip().to_string(),
+            i64::from(target_addr.port()),
+        );
+        asset.tags = vec!["openwrt".to_string()];
+        asset.credential_id = Some(cred.id);
+        db.add_asset(asset).await.unwrap();
+
+        let client_key =
+            Arc::new(russh::keys::PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519).unwrap());
+        let client_pub = client_key.public_key();
+        db.add_authorized_key(NewAuthorizedKey::new(
+            "plain-client",
+            client_pub.to_openssh().unwrap(),
+            key_fingerprint(client_pub),
+        ))
+        .await
+        .unwrap();
+
+        let (hop_addr, _shutdown_tx, _temp, hop_task) = spawn_test_hop(db, master_key, 5).await;
+        let client = connect_test_hop(hop_addr, "hop", &client_key).await;
+
+        // 1. TERM=dumb shell uses plain numbered menu without alt-screen.
+        let mut dumb_ch = client.channel_open_session().await.unwrap();
+        dumb_ch
+            .request_pty(true, "dumb", 80, 24, 0, 0, &[])
+            .await
+            .unwrap();
+        dumb_ch.request_shell(true).await.unwrap();
+
+        let mut dumb_buf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(msg) = dumb_ch.wait().await {
+                if let ChannelMsg::Data { data } = msg {
+                    dumb_buf.extend_from_slice(&data);
+                    if String::from_utf8_lossy(&dumb_buf).contains("Select asset number") {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("dumb menu initial output");
+        let dumb_text = String::from_utf8_lossy(&dumb_buf);
+        assert!(dumb_text.contains("1) openwrt"));
+        assert!(!dumb_text.contains("\x1b[?1049h"));
+
+        dumb_ch.data(&b"1\n"[..]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut out = Vec::new();
+            while let Some(msg) = dumb_ch.wait().await {
+                if let ChannelMsg::Data { data } = msg {
+                    out.extend_from_slice(&data);
+                    if String::from_utf8_lossy(&out).contains("WELCOME-SHELL") {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("selecting 1\\n in dumb menu should connect");
+
+        client
+            .disconnect(russh::Disconnect::ByApplication, "done", "en")
+            .await
+            .ok();
+
+        // 2. Fresh connection running exec `--plain` uses plain numbered menu without alt-screen.
+        let plain_client = connect_test_hop(hop_addr, "hop", &client_key).await;
+        let mut plain_ch = plain_client.channel_open_session().await.unwrap();
+        plain_ch
+            .request_pty(true, "xterm-256color", 80, 24, 0, 0, &[])
+            .await
+            .unwrap();
+        wait_for_channel_success(&mut plain_ch).await;
+        plain_ch.exec(true, b"--plain".to_vec()).await.unwrap();
+        wait_for_channel_success(&mut plain_ch).await;
+
+        let mut plain_buf = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(msg) = plain_ch.wait().await {
+                if let ChannelMsg::Data { data } = msg {
+                    plain_buf.extend_from_slice(&data);
+                    if String::from_utf8_lossy(&plain_buf).contains("Select asset number") {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("plain exec menu initial output");
+        let plain_text = String::from_utf8_lossy(&plain_buf);
+        assert!(plain_text.contains("1) openwrt"));
+        assert!(!plain_text.contains("\x1b[?1049h"));
+
+        plain_ch.data(&b"1\n"[..]).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let mut out = Vec::new();
+            while let Some(msg) = plain_ch.wait().await {
+                if let ChannelMsg::Data { data } = msg {
+                    out.extend_from_slice(&data);
+                    if String::from_utf8_lossy(&out).contains("WELCOME-SHELL") {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("selecting 1\\n in --plain menu should connect");
+
+        plain_client
+            .disconnect(russh::Disconnect::ByApplication, "done", "en")
+            .await
+            .ok();
+        hop_task.abort();
+        target_task.abort();
     }
 }

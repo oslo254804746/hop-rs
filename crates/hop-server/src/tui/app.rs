@@ -76,7 +76,12 @@ impl TuiResources {
         self.app.set_assets(assets);
     }
 
+    pub fn update_asset_health(&mut self, updated: &Asset) -> bool {
+        self.app.update_asset_health(updated)
+    }
+
     pub fn enter_screen(&mut self) -> Result<Vec<u8>> {
+        self.terminal.backend_mut().write_all(b"\x1b[?2026h")?;
         execute!(
             self.terminal.backend_mut(),
             EnterAlternateScreen,
@@ -86,7 +91,9 @@ impl TuiResources {
             MoveTo(0, 0)
         )?;
         self.terminal.clear()?;
-        self.render()
+        self.terminal.draw(|frame| views::draw(frame, &self.app))?;
+        self.terminal.backend_mut().write_all(b"\x1b[?2026l")?;
+        Ok(self.take_output()?)
     }
 
     pub fn leave_screen(&mut self) -> Result<Vec<u8>> {
@@ -107,17 +114,22 @@ impl TuiResources {
     }
 
     pub fn resize(&mut self, width: u16, height: u16) -> Result<Vec<u8>> {
+        self.terminal.backend_mut().write_all(b"\x1b[?2026h")?;
         self.terminal.resize(Rect {
             x: 0,
             y: 0,
             width: width.max(40),
             height: height.max(10),
         })?;
-        self.render()
+        self.terminal.draw(|frame| views::draw(frame, &self.app))?;
+        self.terminal.backend_mut().write_all(b"\x1b[?2026l")?;
+        Ok(self.take_output()?)
     }
 
     pub fn render(&mut self) -> Result<Vec<u8>> {
+        self.terminal.backend_mut().write_all(b"\x1b[?2026h")?;
         self.terminal.draw(|frame| views::draw(frame, &self.app))?;
+        self.terminal.backend_mut().write_all(b"\x1b[?2026l")?;
         Ok(self.take_output()?)
     }
 
@@ -146,6 +158,7 @@ pub struct TuiApp {
     pub query: String,
     pub selected: usize,
     pub searching: bool,
+    pub show_help: bool,
     pub status_notice: Option<String>,
 }
 
@@ -161,10 +174,24 @@ struct FilteredAssetCache {
     assets: Vec<Asset>,
 }
 
+pub fn is_connectable_asset(asset: &Asset) -> bool {
+    asset.protocol == hop_core::ASSET_PROTOCOL_SSH && asset.credential_id.is_some()
+}
+
+pub fn ordered_assets(assets: &[Asset]) -> Vec<Asset> {
+    let mut ordered = assets.to_vec();
+    ordered.sort_by(|left, right| {
+        asset_group_sort_key(left)
+            .cmp(&asset_group_sort_key(right))
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    ordered
+}
+
 impl TuiApp {
     pub fn new(assets: Vec<Asset>) -> Self {
         let filtered_assets = assets.clone();
-        Self {
+        let mut app = Self {
             assets,
             filtered_cache: RefCell::new(FilteredAssetCache {
                 query: String::new(),
@@ -173,8 +200,11 @@ impl TuiApp {
             query: String::new(),
             selected: 0,
             searching: false,
+            show_help: false,
             status_notice: None,
-        }
+        };
+        app.select_default_index();
+        app
     }
 
     pub fn set_assets(&mut self, assets: Vec<Asset>) {
@@ -190,14 +220,36 @@ impl TuiApp {
             assets: refreshed,
         };
         let ordered = self.ordered_filtered_assets();
-        let max_idx = ordered.len().saturating_sub(1);
         if let Some(id) = selected_id {
             if let Some(pos) = ordered.iter().position(|asset| asset.id == id) {
                 self.selected = pos;
                 return;
             }
         }
-        self.selected = self.selected.min(max_idx);
+        self.selected = preferred_asset_index(&ordered, &self.query);
+    }
+
+    pub fn update_asset_health(&mut self, updated: &Asset) -> bool {
+        let mut changed = false;
+        if let Some(asset) = self.assets.iter_mut().find(|asset| asset.id == updated.id) {
+            if asset.health != updated.health {
+                asset.health = updated.health.clone();
+                changed = true;
+            }
+        }
+        if let Some(asset) = self
+            .filtered_cache
+            .borrow_mut()
+            .assets
+            .iter_mut()
+            .find(|asset| asset.id == updated.id)
+        {
+            if asset.health != updated.health {
+                asset.health = updated.health.clone();
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn filtered_assets(&self) -> Vec<Asset> {
@@ -214,10 +266,11 @@ impl TuiApp {
     }
 
     fn compute_filtered_assets(&self) -> Vec<Asset> {
-        if self.query.trim().is_empty() {
+        let trimmed = self.query.trim();
+        if trimmed.is_empty() {
             return self.assets.clone();
         }
-        if let Some(tag) = tag_query(&self.query) {
+        if let Some(tag) = tag_query(trimmed) {
             return self
                 .assets
                 .iter()
@@ -233,7 +286,7 @@ impl TuiApp {
         let names: Vec<String> = self.assets.iter().map(|asset| asset.name.clone()).collect();
         let mut matcher = Matcher::new(Config::DEFAULT);
         let pattern = Pattern::new(
-            &self.query,
+            trimmed,
             CaseMatching::Ignore,
             Normalization::Smart,
             AtomKind::Fuzzy,
@@ -246,13 +299,12 @@ impl TuiApp {
     }
 
     fn ordered_filtered_assets(&self) -> Vec<Asset> {
-        let mut assets = self.filtered_assets();
-        assets.sort_by(|left, right| {
-            asset_group_sort_key(left)
-                .cmp(&asset_group_sort_key(right))
-                .then_with(|| left.name.cmp(&right.name))
-        });
-        assets
+        ordered_assets(&self.filtered_assets())
+    }
+
+    fn select_default_index(&mut self) {
+        let ordered = self.ordered_filtered_assets();
+        self.selected = preferred_asset_index(&ordered, &self.query);
     }
 
     pub fn grouped_items(&self) -> Vec<AssetListItem> {
@@ -277,8 +329,29 @@ impl TuiApp {
     }
 
     pub fn handle_input(&mut self, input: TuiInput) -> TuiAction {
+        if self.show_help {
+            match input {
+                TuiInput::Char('?') | TuiInput::Escape | TuiInput::Enter | TuiInput::CtrlC => {
+                    self.show_help = false;
+                }
+                TuiInput::Char('q') => return TuiAction::Quit,
+                TuiInput::Char('/') => {
+                    self.show_help = false;
+                    self.searching = true;
+                    self.status_notice = None;
+                    self.query.clear();
+                    self.select_default_index();
+                }
+                _ => {}
+            }
+            return TuiAction::None;
+        }
         match input {
             TuiInput::Char('q') if !self.searching => return TuiAction::Quit,
+            TuiInput::Char('?') if !self.searching => {
+                self.show_help = true;
+                self.status_notice = None;
+            }
             TuiInput::Char('f') | TuiInput::Char('F') if !self.searching => {
                 return TuiAction::Refresh;
             }
@@ -290,15 +363,15 @@ impl TuiApp {
                 self.searching = true;
                 self.status_notice = None;
                 self.query.clear();
-                self.selected = 0;
+                self.select_default_index();
             }
             TuiInput::Char(ch) if self.searching => {
                 self.query.push(ch);
-                self.selected = 0;
+                self.select_default_index();
             }
             TuiInput::Backspace if self.searching => {
                 self.query.pop();
-                self.selected = 0;
+                self.select_default_index();
             }
             TuiInput::Escape => {
                 self.searching = false;
@@ -307,7 +380,7 @@ impl TuiApp {
                 self.query.clear();
                 self.searching = false;
                 self.status_notice = None;
-                self.selected = 0;
+                self.select_default_index();
             }
             TuiInput::Up => {
                 self.status_notice = None;
@@ -331,8 +404,42 @@ impl TuiApp {
     }
 }
 
+fn preferred_asset_index(ordered: &[Asset], query: &str) -> usize {
+    if ordered.is_empty() {
+        return 0;
+    }
+    let trimmed = query.trim();
+    if !trimmed.is_empty() && tag_query(trimmed).is_none() {
+        if let Some(pos) = ordered
+            .iter()
+            .position(|asset| asset.name == trimmed && is_connectable_asset(asset))
+        {
+            return pos;
+        }
+        if let Some(pos) = ordered.iter().position(|asset| {
+            asset.name.eq_ignore_ascii_case(trimmed) && is_connectable_asset(asset)
+        }) {
+            return pos;
+        }
+        if let Some(pos) = ordered.iter().position(|asset| asset.name == trimmed) {
+            return pos;
+        }
+        if let Some(pos) = ordered
+            .iter()
+            .position(|asset| asset.name.eq_ignore_ascii_case(trimmed))
+        {
+            return pos;
+        }
+    }
+    ordered.iter().position(is_connectable_asset).unwrap_or(0)
+}
+
 fn tag_query(query: &str) -> Option<&str> {
     let query = query.trim();
+    if let Some(value) = query.strip_prefix('#') {
+        let trimmed = value.trim();
+        return (!trimmed.is_empty()).then_some(trimmed);
+    }
     let (prefix, value) = query.split_once(':')?;
     prefix
         .eq_ignore_ascii_case("tag")
@@ -355,7 +462,7 @@ fn asset_group_sort_key(asset: &Asset) -> (bool, &str) {
     }
 }
 
-fn asset_group_label(asset: &Asset) -> String {
+pub fn asset_group_label(asset: &Asset) -> String {
     first_non_empty_tag(asset)
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| "untagged".to_string())
@@ -574,5 +681,154 @@ mod tests {
             .collect();
 
         assert_eq!(groups, vec!["alpha", "west", "untagged"]);
+    }
+
+    fn managed_asset(name: &str, tags: &[&str]) -> Asset {
+        let mut item = tagged_asset(name, tags);
+        item.credential_id = Some("cred-1".to_string());
+        item
+    }
+
+    fn tcp_asset(name: &str, tags: &[&str]) -> Asset {
+        let mut item = tagged_asset(name, tags);
+        item.protocol = hop_core::ASSET_PROTOCOL_TCP.to_string();
+        item
+    }
+
+    #[test]
+    fn default_selection_skips_leading_non_connectable_assets() {
+        let app = TuiApp::new(vec![
+            tcp_asset("a-tcp", &["alpha"]),
+            tagged_asset("b-proxy-only", &["alpha"]),
+            managed_asset("c-ssh", &["beta"]),
+        ]);
+
+        assert_eq!(app.selected, 2);
+        assert_eq!(app.selected_asset().unwrap().name, "c-ssh");
+    }
+
+    #[test]
+    fn search_prioritizes_exact_connectable_asset_over_fuzzy_and_group_name() {
+        let mut app = TuiApp::new(vec![
+            managed_asset("alpha-openwrt", &["openwrt"]),
+            managed_asset("openwrt", &["openwrt"]),
+            tcp_asset("openwrt-tcp", &["openwrt"]),
+        ]);
+
+        for input in "/openwrt".chars() {
+            app.handle_input(TuiInput::Char(input));
+        }
+
+        assert_eq!(app.selected_asset().unwrap().name, "openwrt");
+    }
+
+    #[test]
+    fn search_skips_non_connectable_first_match_when_no_exact_match() {
+        let mut app = TuiApp::new(vec![
+            tcp_asset("a-web-tcp", &["web"]),
+            managed_asset("b-web-ssh", &["web"]),
+        ]);
+
+        for input in "/web".chars() {
+            app.handle_input(TuiInput::Char(input));
+        }
+
+        assert_eq!(app.selected_asset().unwrap().name, "b-web-ssh");
+    }
+
+    #[test]
+    fn hash_tag_query_filters_assets_by_tag() {
+        let mut app = TuiApp::new(vec![
+            managed_asset("router-1", &["openwrt"]),
+            managed_asset("db-1", &["db"]),
+        ]);
+        app.query = "#openwrt".to_string();
+        assert_eq!(app.filtered_assets().len(), 1);
+        assert_eq!(app.filtered_assets()[0].name, "router-1");
+    }
+
+    #[test]
+    fn handle_bytes_confirms_with_cr_lf_and_crlf_in_menu_and_search() {
+        let assets = vec![
+            managed_asset("alpha", &["a"]),
+            managed_asset("openwrt", &["openwrt"]),
+        ];
+        for bytes in [b"\r".as_slice(), b"\n".as_slice(), b"\r\n".as_slice()] {
+            let mut tui = TuiResources::from_terminal_handle(
+                TerminalHandle::new_for_test(),
+                80,
+                24,
+                assets.clone(),
+            )
+            .unwrap();
+            let (action, output) = tui.handle_bytes(bytes).unwrap();
+            assert!(matches!(action, TuiAction::Connect(asset) if asset.name == "alpha"));
+            assert!(output
+                .windows(b"\x1b[?2026h".len())
+                .any(|w| w == b"\x1b[?2026h"));
+            assert!(output
+                .windows(b"\x1b[?2026l".len())
+                .any(|w| w == b"\x1b[?2026l"));
+        }
+
+        for suffix in [b"\r".as_slice(), b"\n".as_slice(), b"\r\n".as_slice()] {
+            let mut tui = TuiResources::from_terminal_handle(
+                TerminalHandle::new_for_test(),
+                80,
+                24,
+                assets.clone(),
+            )
+            .unwrap();
+            let mut input = b"/openwrt".to_vec();
+            input.extend_from_slice(suffix);
+            let (action, _) = tui.handle_bytes(&input).unwrap();
+            assert!(matches!(action, TuiAction::Connect(asset) if asset.name == "openwrt"));
+        }
+    }
+
+    #[test]
+    fn update_asset_health_updates_in_place_without_moving_selection_or_notice() {
+        let mut app = TuiApp::new(vec![
+            managed_asset("first", &["a"]),
+            managed_asset("second", &["b"]),
+        ]);
+        app.selected = 1;
+        app.searching = true;
+        app.query = "".to_string();
+        app.status_notice = Some("keep me".to_string());
+
+        let mut probed = managed_asset("first", &["a"]);
+        probed.health.status = hop_core::ASSET_HEALTH_HEALTHY.to_string();
+        probed.health.latency_ms = Some(7);
+
+        assert!(app.update_asset_health(&probed));
+        assert!(!app.update_asset_health(&probed));
+        assert_eq!(app.selected, 1);
+        assert_eq!(app.selected_asset().unwrap().name, "second");
+        assert!(app.searching);
+        assert_eq!(app.status_notice.as_deref(), Some("keep me"));
+        assert_eq!(app.filtered_assets()[0].health.latency_ms, Some(7));
+    }
+
+    #[test]
+    fn question_mark_toggles_help_panel() {
+        let mut app = TuiApp::new(vec![managed_asset("web-prod-01", &[])]);
+        assert!(!app.show_help);
+
+        assert!(matches!(
+            app.handle_input(TuiInput::Char('?')),
+            TuiAction::None
+        ));
+        assert!(app.show_help);
+
+        assert!(matches!(app.handle_input(TuiInput::Enter), TuiAction::None));
+        assert!(!app.show_help);
+
+        app.handle_input(TuiInput::Char('?'));
+        assert!(app.show_help);
+        assert!(matches!(
+            app.handle_input(TuiInput::Char('q')),
+            TuiAction::Quit
+        ));
     }
 }
